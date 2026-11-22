@@ -15,6 +15,7 @@ import gzip, io, json, os, re, sys, tarfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONTS = os.path.join(ROOT, 'kit', 'runtime', 'fonts')
 APP = os.path.join(ROOT, 'apps', 'jap_ridetube')
+NEW_KIT = ('touchpad.js',)   # 10.1.0 (from JustAnotherPU's 0.5.0): the controller's touchpad
 VERSIONED = ('package/package.json', 'package/npm-shrinkwrap.json', 'package/rhmiData/application.json',
              'package/javascript/kit/app-spec.json')
 
@@ -111,12 +112,24 @@ def main():
             t[sid] = app['title']
         t = {k: (v.replace('RideTube', app['title']) if isinstance(v, str) else v) for k, v in t.items()}
         put(n, json.dumps(t, ensure_ascii=False).encode('utf-8'))
-    # the app's and the kit's code from this repository (identical to the published 0.3.8 but for the VPN build's changes)
+    # the app's and the kit's code from this repository (identical to the published 0.3.8 but for the VPN build's changes;
+    # NEW_KIT: files the published 0.3.8 does not have)
     kr = os.path.join(ROOT, 'kit', 'runtime')
     for f in sorted(os.listdir(kr)):
         if f.endswith('.js'):
-            assert 'package/javascript/kit/' + f in members, f
+            assert 'package/javascript/kit/' + f in members or f in NEW_KIT, f
             put('package/javascript/kit/' + f, open(os.path.join(kr, f), 'rb').read())
+    # the car's interfaces the app may use (MainApp makes its SOME/IP configs from manifest.json's proxies when it
+    # installs the app): app.json's signals, as kit/tools/build.py's manifest_for (10.1.0: the touchpad, the volume)
+    man = json.loads(members['package/manifest.json'][1])
+    for iface, fields in app.get('signals', {}).items():
+        entry = {'instances': fields.get('_instances', '1')}
+        attrs = {k: v for k, v in fields.items() if not k.startswith('_')}
+        if attrs: entry['attributes'] = attrs
+        if fields.get('_methods'): entry['methods'] = fields['_methods']
+        if fields.get('_broadcasts'): entry['broadcasts'] = fields['_broadcasts']
+        man['proxies'][iface] = entry
+    put('package/manifest.json', json.dumps(man, indent=2).encode('utf-8'))
     for f, to in (('main.js', 'app.js'), ('yt.js', 'yt.js'), ('speller.js', 'speller.js'), ('tr.js', 'tr.js')):
         put('package/javascript/' + to, open(os.path.join(ROOT, 'apps', 'jap_ridetube', f), 'rb').read())
     for f in ('cyrillic.json', 'cyrillic-bold.json'):

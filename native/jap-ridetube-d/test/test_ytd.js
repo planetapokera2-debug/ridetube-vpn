@@ -1682,6 +1682,48 @@ async function main() {
         Object.assign(d.opts, { measure: saved.measure, leaseFile: saved.lease, socks: saved.opt }); d.socksUp = saved.socks;
     });
 
+    await t('Watch later: its next pages followed (TVHTML5 sends 15 a page), the first page sent at once; a failing page keeps the rest; first: one page; Home asks none', async () => {
+        const { Account, nextPageToken } = require('../ytd.js');
+        const dir = fs.mkdtempSync(path.join(tmp, 'pg-')), file = path.join(dir, 'account.json');
+        fs.writeFileSync(file, JSON.stringify({ cid: 'c', sec: 's', access: 'tok', refresh: 'r', exp: Date.now() + 3600000 }));
+        const vid = (n) => 'V' + String(n).padStart(10, '0');   // 11 characters, as a video id
+        const tile = (n) => ({ tileRenderer: { contentId: vid(n), contentType: 'TILE_CONTENT_TYPE_VIDEO', onSelectCommand: { watchEndpoint: { videoId: vid(n) } },
+            metadata: { tileMetadataRenderer: { title: { simpleText: 'Song ' + n } } } } });
+        const list = (from, next) => ({ contents: [from, from + 1, from + 2].map(tile), continuations: next ? [{ nextContinuationData: { continuation: next } }] : undefined });
+        // as VLWL answers (2026-11): the list in the right column, the next page's token under it; a next page in continuationContents
+        const first = { contents: { tvBrowseRenderer: { content: { tvSurfaceContentRenderer: { content: { twoColumnRenderer: { rightColumn: { playlistVideoListRenderer: list(0, 'p2') } } } } } } } };
+        const more = { p2: { continuationContents: { playlistVideoListContinuation: list(3, 'p3') } }, p3: { continuationContents: { playlistVideoListContinuation: list(6, null) } } };
+        assert.deepStrictEqual([nextPageToken(first), nextPageToken(more.p2), nextPageToken(more.p3), nextPageToken({})], ['p2', 'p3', null, null]);
+        const run = async (which, fail, firstOnly) => {
+            const asked = [], evs = [], logs2 = [];
+            const ytr = (method, url, headers, body) => {
+                asked.push(body.continuation || body.browseId);
+                if (body.continuation) assert.strictEqual(body.context.client.clientName, 'TVHTML5', 'next pages as the TV');
+                if (body.continuation === fail) return Promise.reject(new Error('timeout'));
+                return Promise.resolve({ status: 200, body: JSON.stringify(body.continuation ? more[body.continuation] : first) });
+            };
+            const acc = new Account({ accountFile: file, ytRequest: ytr, ytTimeoutMs: 1000, log: (m) => logs2.push(m) }, (e) => evs.push(e));
+            await acc.feed(which, firstOnly);
+            return { asked, evs, ev: evs[evs.length - 1], logs: logs2 };
+        };
+        let x = await run('wl', null);
+        assert.deepStrictEqual([x.asked, x.ev.items.map((v) => v.title)], [['VLWL', 'p2', 'p3'], [0, 1, 2, 3, 4, 5, 6, 7, 8].map((n) => 'Song ' + n)], 'all three pages');
+        assert.deepStrictEqual(x.evs.map((e) => [e.ev, e.which, e.partial, e.items.length]), [['feed', 'wl', true, 3], ['feed', 'wl', undefined, 9]], 'the first page at once (partial), then the whole list');
+        x = await run('wl', 'p3');
+        assert.deepStrictEqual([x.ev.error, x.ev.items.length], [undefined, 6], 'the third page fails: the first two still show');
+        assert.ok(x.logs.some((m) => /next page: browse timeout/.test(m)), 'logged');
+        x = await run('wl', null, true);
+        assert.deepStrictEqual([x.asked, x.evs.length, x.ev.partial, x.ev.items.length], [['VLWL'], 1, undefined, 3], 'first (Home\'s shelf): the first page only');
+        x = await run('home', null);
+        assert.deepStrictEqual([x.asked, x.evs.length, x.ev.items.length], [['FEwhat_to_watch'], 1, 3], 'Home: one page, no next one asked');
+        // 1000 at most: 70 pages of 15 would be 1050 - it stops once 1000 are read
+        const big = (n) => ({ continuationContents: { playlistVideoListContinuation: { contents: Array.from({ length: 15 }, (_, k) => tile(n * 15 + k)), continuations: [{ nextContinuationData: { continuation: 'q' + (n + 1) } }] } } });
+        const asked2 = [], evs2 = [];
+        const ytb = (method, url, headers, body) => { asked2.push(body.continuation || body.browseId); return Promise.resolve({ status: 200, body: JSON.stringify(body.continuation ? big(Number(body.continuation.slice(1))) : big(0)) }); };
+        await new Account({ accountFile: file, ytRequest: ytb, ytTimeoutMs: 1000, log: () => {} }, (e) => evs2.push(e)).feed('wl');
+        assert.deepStrictEqual([asked2.length, evs2[evs2.length - 1].items.length], [67, 1000], 'stops at 1000 videos (67 pages)');
+    });
+
     await t('measureRequest: the body counted, not kept; cut at maxMs; the time to the answer\'s head', async () => {
         const https = require('https'), cp = require('child_process');
         const kd = path.join(tmp, 'tls');

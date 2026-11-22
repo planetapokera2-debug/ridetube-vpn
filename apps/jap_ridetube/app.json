@@ -2,7 +2,7 @@
   "id": "jap_ridetube",
   "title": "ТвойТюб",
   "description": "Video in the car: an unofficial client for YouTube. Your Home, Subscriptions and Watch later (signed in on the car), search, channels and chapters; the sound through the car's media player, the picture only while parked (a podcast view while driving). Needs the jap-ridetube-d tool. VPN build (planetapokera2-debug/ridetube-vpn, modified): in Russian, the feeds too; the knob turns through the videos one by one; a pause when leaving the app; the 12 V battery pause off by default.",
-  "version": "10.0.0",
+  "version": "10.1.0",
   "license": "GPL-3.0-or-later",
   "vendor": "custom",
   "loggingId": "OAA6",
@@ -13,6 +13,25 @@
     },
     "de.bmw.infotainment.vehicle.CDS": {
       "statusBattery2": "rs"
+    },
+    "de.bmw.infotainment.controlelements.FrontCCU": {
+      "ccsControlTouchCCU": "w",
+      "_optional": "touch mode on the controller's touchpad while the app shows (two fingers scroll, one moves a pointer)"
+    },
+    "de.bmw.infotainment.ControllerElements": {
+      "ZBETouchFrontSide": "rs",
+      "_optional": "the controller's touchpad"
+    },
+    "org.genivi.am.commandinterface.CommandControl": {
+      "_instances": "1",
+      "_methods": [
+        "getListMainSinks"
+      ],
+      "_broadcasts": [
+        "volumeChanged",
+        "sinkMuteStateChanged"
+      ],
+      "_optional": "the volume display"
     }
   },
   "screens": [
@@ -184,7 +203,7 @@
       "type": "bool",
       "default": true
     },
-{
+    {
       "key": "audio_drive",
       "label": "Sound only while driving (the video is not loaded: less data)",
       "type": "bool",

@@ -630,6 +630,10 @@ async function runInner(impl) {
          * it), or null for the kit's own ring (the header, a scrolling page, the targets, the bar).
          */
         onKnob(fn) { display.onKnob = fn; },
+        /** scroll(dy): move what the page shows by dy px (+ = further down: a sheet's list, else a cv.scroll page), as a finger would; false when nothing moved (the controller's touchpad: touchpad.js). */
+        scroll(dy) { return display.scrollPage(dy); },
+        /** pointer.move(dx, dy) / pointer.tap(): the touchpad's pointer (display.js pointerMove); tap() is false when it is on nothing. */
+        pointer: { move(dx, dy) { display.pointerMove(dx, dy); }, tap() { return display.pointerTap(); } },
         /**
          * onScroll(fn): fn(dy) scrolls a page drawn with cv.scroll = true by dy px (+ = further down), from a
          * finger dragged on it or the controller turned while on it; returns false when already at that end.

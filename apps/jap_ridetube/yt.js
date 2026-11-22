@@ -25,6 +25,7 @@ const SOCKET = '/run/jap-ridetube-d/ctl.sock';
 const MAX_LINE = 1 << 20;            // a 320x180 thumb is 307 kB of base64; anything far past that is not ours
 const FEEDS = ['home', 'subs', 'wl'];
 const FEED_MAX = 20;                 // a feed's flat list (its pictures: as many as drawn, main.js's pool)
+const WL_MAX = 1000;                 // 10.1.0: Watch later whole (service 10.1.0 reads it page by page; before, 20)
 const SHELVES = 8, SHELF_MAX = 12;   // a feed's shelves, the videos in each
 const SIZES = ['160x90', '320x180']; // the thumb sizes the daemon sends
 
@@ -85,7 +86,8 @@ const ACTIVE = ['preparing', 'playing', 'paused'];
 // the service this app needs (VPN build: the picture's wait past the video fetched, 0.3.12; its version said, 0.3.13)
 // 10.0.0 (21.11.2026): our own numbering, far above the original's (JustAnotherPU 0.5 / 0.4), so its releases never
 // replace ours in the Store (same ids); the original's service (0.4.x) is "older" and the page says to update it
-const SERVICE_NEED = '10.0.0';
+// 10.1.0: Watch later whole (read page by page), Home asks its first page only
+const SERVICE_NEED = '10.1.0';
 const older = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); return false; };
 
 class Model {
@@ -203,15 +205,19 @@ class Model {
         } else if (m.ev === 'feed') {
             if (FEEDS.indexOf(m.which) < 0) return;
             const f = this.feeds[m.which] = this.feeds[m.which] || { items: [] };
-            f.loading = false;
+            // 10.1.0: Watch later's first page (partial): it shows, the rest follows - still loading, with longer to come
+            f.loading = m.partial === true && !m.error;
+            f.rest = f.loading; if (f.loading) f.t = Date.now();
+            if (!f.loading && !m.error && m.which === 'wl' && !f.first) f.whole = Date.now();
             if (m.error) f.error = String(m.error); else {
-                f.error = null; f.items = valid(m.items, FEED_MAX);
+                f.error = null; f.items = valid(m.items, m.which === 'wl' ? WL_MAX : FEED_MAX);
                 // shelves: none (an older daemon, or a playlist) = the flat list as a grid
                 f.shelves = (Array.isArray(m.shelves) ? m.shelves : []).filter((s) => s && typeof s === 'object')
                     .map((s) => ({ title: String(s.title || ''), items: valid(s.items, SHELF_MAX) })).filter((s) => s.items.length).slice(0, SHELVES);
                 if (!f.shelves.length) f.shelves = null;
                 this._prune();
             }
+            if (f.again && !f.loading) { f.again = false; this.feed(m.which); }
         } else if (m.ev === 'positions') {
             this.pos = {};
             valid(m.items, 300).forEach((r) => { if (r.total > 0) this.pos[r.id] = r; });
@@ -324,22 +330,35 @@ class Model {
         return this.send({ cmd: 'auth' });
     }
     signOut() { return this.auth.state === 'signed_in' ? this.send({ cmd: 'sign_out' }) : false; }
-    /** (re)load feed which (home|subs|wl); its items stay shown meanwhile */
-    feed(which) {
+    /**
+     * (re)load feed which (home|subs|wl); its items stay shown meanwhile. first (10.1.0): Watch later's first page only
+     * (Home's shelf); the whole list asked while that one loads follows it (again)
+     */
+    feed(which, first) {
         if (FEEDS.indexOf(which) < 0) return false;
         const f = this.feeds[which] = this.feeds[which] || { items: [] };
-        if (f.loading || this.auth.state !== 'signed_in') return false;
-        f.loading = true; f.error = null; f.t = Date.now();
+        if (this.auth.state !== 'signed_in') return false;
+        if (f.loading) { if (!first && f.first) f.again = true; return false; }
+        if (first && f.whole && Date.now() - f.whole < 600000) return false;   // the whole list read lately: Home shows its first ones
+        f.loading = true; f.error = null; f.t = Date.now(); f.first = !!first;
         this._changed();
-        if (this.send({ cmd: 'feed', which })) return true;
+        if (this.send(first ? { cmd: 'feed', which, first: true } : { cmd: 'feed', which })) return true;
         f.loading = false; f.error = 'The RideTube service (jap-ridetube-d) is not running';
         return false;
     }
     /** a feed with no answer after ms: an error, as for searches */
     checkFeeds(now, ms) {
         let any = false;
+        const again = [];
         FEEDS.map((w) => this.feeds[w]).concat([this.chans, this.chan])
-            .forEach((f) => { if (f && f.loading && now - f.t >= ms) { f.loading = false; f.error = 'No answer from the RideTube service'; any = true; } });
+            .forEach((f, i) => {
+                if (!f || !f.loading || now - f.t < (f.rest ? ms * 6 : ms)) return;
+                // the rest of a list that showed its first page: it stops there, the videos read so far stay (no error)
+                f.loading = false; if (f.rest) f.rest = false; else f.error = 'No answer from the RideTube service';
+                if (f.again && FEEDS[i]) { f.again = false; again.push(FEEDS[i]); }
+                any = true;
+            });
+        again.forEach((w) => this.feed(w));
         if (any) this._changed();
         return any;
     }

@@ -290,7 +290,17 @@ async function appFrames() {
     // parked: the car reads 0 km/h (the video gate counts no speed as moving)
     let speedH = null;
     let batH = null;
-    hu.ctx.signals = { watch: async (i, n, h) => { if (h && h.statusCarSpeed2) { speedH = h.statusCarSpeed2; speedH({ speedVehicleCentreOfGravity: 0 }); } if (h && h.statusBattery2) batH = h.statusBattery2; return {}; } };
+    // 10.1.0: the controller's touchpad and touch mode (FrontCCU set), the audio manager's sinks and volume events (CommandControl)
+    const car = { padH: null, sets: [], ev: {}, sinks: [{ sinkID: 1, name: 'Main', volume: 12, muteState: 'MS_UNMUTED' }] };
+    hu.ctx.signals = {
+        watch: async (i, n, h) => { if (h && h.statusCarSpeed2) { speedH = h.statusCarSpeed2; speedH({ speedVehicleCentreOfGravity: 0 }); } if (h && h.statusBattery2) batH = h.statusBattery2; if (h && h.ZBETouchFrontSide) car.padH = h.ZBETouchFrontSide; return {}; },
+        proxy: async (i) => ({ i }),
+        set: async (p, f, v) => { car.sets.push(p.i + '.' + f + '=' + v.controlTouchActiveFrontSide); },
+        call: async (p, m) => (m === 'getListMainSinks' ? { listMainSinks: car.sinks, amError: 'E_OK' } : Promise.reject(new Error('no ' + m))),
+        on: async (p, name, fn) => { car.ev[name] = fn; },
+    };
+    hu.ctx.scroll = (dy) => disp.scrollPage(dy);
+    hu.ctx.pointer = { move: (dx, dy) => disp.pointerMove(dx, dy), tap: () => disp.pointerTap() };
     // (the stub's ctx predates these: as kit/mgu.js)
     hu.ctx.hideButton = (id, hide) => disp.hideButton(id, hide);
     hu.ctx.onPageFocus = (fn) => { disp.onPageFocus = fn; };
@@ -336,17 +346,17 @@ async function appFrames() {
     assert.strictEqual(d.cmds('thumb').length, 0, 'no tiles, no thumbs');
     assert.strictEqual(d.cmds('library').length, 0, 'no library asked');
     // an app updated without its service: a line on the page says which one to update (state events say the version, 0.3.13 on)
-    const OLDS = 'Update the RideTube service in the MGU Store: an older one on the car, this app needs 10.0.0';
+    const OLDS = 'Update the RideTube service in the MGU Store: an older one on the car, this app needs 10.1.0';
     d.send({ ev: 'state', state: 'idle' });
     await sleep(100); said.length = 0; await hu.loopFn();
     assert.ok(said.indexOf(OLDS) >= 0, 'an older service: ' + said.join('|'));
     d.send({ ev: 'state', state: 'idle', version: '0.3.16' });
     await sleep(100); said.length = 0; await hu.loopFn();
-    assert.ok(said.some((x) => /: 0\.3\.16 on the car, this app needs 10\.0\.0$/.test(x)), '0.3.16: ' + said.join('|'));
+    assert.ok(said.some((x) => /: 0\.3\.16 on the car, this app needs 10\.1\.0$/.test(x)), '0.3.16: ' + said.join('|'));
     d.send({ ev: 'state', state: 'idle', version: '0.4.8' });          // the original author's service (JustAnotherPU)
     await sleep(100); said.length = 0; await hu.loopFn();
-    assert.ok(said.some((x) => /: 0\.4\.8 on the car, this app needs 10\.0\.0$/.test(x)), 'the original\'s 0.4.8: ' + said.join('|'));
-    d.send({ ev: 'state', state: 'idle', version: '10.0.0' });
+    assert.ok(said.some((x) => /: 0\.4\.8 on the car, this app needs 10\.1\.0$/.test(x)), 'the original\'s 0.4.8: ' + said.join('|'));
+    d.send({ ev: 'state', state: 'idle', version: '10.1.0' });
     await sleep(100); said.length = 0; await hu.loopFn();
     assert.ok(!said.some((x) => /Update the RideTube service/.test(x)), 'the one it needs: no line');
     console.log('ok   an older service (or one that does not say its version): the page says to update it');
@@ -925,6 +935,80 @@ async function appFrames() {
         disp._ccu({ frontRotaryEncoderOperation: kc, frontRotaryEncoderPushButton: 0, frontRotaryEncoderDeflection: 0 });
         disp.onBack(false); await drawn();
         console.log('ok   the knob turns through the tiles one by one (shelf, next shelf, back), a press plays');
+        // 10.1.0 (JustAnotherPU's 0.5.0): the controller's touchpad - touch mode on while the page shows; two fingers up:
+        // the page goes up with them (natural, as on an iPhone), down: it comes back; one finger, a hovering hand (Z1 = 2)
+        // or a resting one: no scroll
+        {
+            await until(() => car.sets.indexOf('de.bmw.infotainment.controlelements.FrontCCU.ccsControlTouchCCU=TOUCH_AKTIV') >= 0, 2000, 'touch mode on while the app shows');
+            assert.ok(car.padH, 'the touchpad watched');
+            disp.onScroll(-1e6); disp._focus(null); await drawn(); await serve(); await drawn();
+            const t3 = () => disp.pageTargets.find((t) => /^h:2:/.test(t.key));
+            const pad = (y1, y2, z) => car.padH({ statusSystemModeFrontSide: 3, touchCoordinatesX1FrontSide: 200, touchCoordinatesY1FrontSide: y1, touchCcoordinatesX2FrontSide: y2 ? 280 : 0, touchCoordinatesY2FrontSide: y2 || 0, touchCoordinatesZ1FrontSide: z || 0 });
+            const lift = () => car.padH({ statusSystemModeFrontSide: 3 });
+            const stroke = async (a, b, two, z) => { for (let k = 0; k <= 10; k++) { const y = a + (b - a) * k / 10; pad(y, two ? y + 4 : 0, z); } lift(); await drawn(); await sleep(300); await drawn(); };
+            const yA = t3().y;
+            await stroke(100, 300, false);
+            assert.strictEqual(t3().y, yA, 'one finger on the pad: no scroll');
+            await stroke(100, 300, true, 2);
+            assert.strictEqual(t3().y, yA, 'a hovering hand (Z1 = 2): no scroll');
+            await stroke(100, 300, true);
+            assert.ok(t3().y < yA - 100, 'two fingers up: the tiles went up (' + yA + ' -> ' + t3().y + ')');
+            const yB = t3().y;
+            await stroke(300, 200, true);
+            assert.ok(t3().y > yB + 50, 'two fingers down: they came back down (' + yB + ' -> ' + t3().y + ')');
+            const yC = t3().y;
+            await stroke(200, 203, true);
+            assert.strictEqual(t3().y, yC, 'a resting hand (3 units): no scroll');
+            // one finger, slowly: the pointer moves, what is under it gets the controller, the page stays put;
+            // a short tap on the pad plays the tile it is on; a turn of the knob hides it
+            const one = async (x, y) => { car.padH({ statusSystemModeFrontSide: 3, touchCoordinatesX1FrontSide: x, touchCoordinatesY1FrontSide: y, touchCoordinatesZ1FrontSide: 0 }); await sleep(20); };
+            const visible = (q) => { const r = disp._rectOf(q); return r && /^tgt:h:\d+:h\d+_\d+$/.test(q.k) && r.x >= 150 && r.x + r.w * 2.2 < disp.place.w && r.y >= 100 && r.y + r.h < disp.place.h; };
+            const from = disp._ring().find(visible);
+            assert.ok(from, 'a whole tile on screen with one to its right');
+            disp.ptr = null; disp._focus(from); await drawn(); await sleep(100); await drawn();
+            await one(200, 200); await sleep(250);
+            for (let k = 1; k <= 10; k++) await one(200 + k * 10, 200);   // right, 0.5 pad unit/ms: about one tile
+            lift(); await drawn(); await sleep(80); await drawn();
+            assert.ok(disp.ptrShown(), 'one finger: the pointer shows');
+            const fk = disp.focusKey, pr = disp.ptr, atq = disp._ring().find((q) => q.k === fk), ar = atq && disp._rectOf(atq);
+            assert.ok(ar && pr.x >= ar.x && pr.x < ar.x + ar.w && pr.y >= ar.y && pr.y < ar.y + ar.h, 'the controller is on what the pointer is on: ' + fk + ' ' + JSON.stringify(pr));
+            assert.ok(fk !== from.k && fk.split(':')[2] === from.k.split(':')[2], 'moved right along the row: ' + from.k + ' -> ' + fk);
+            assert.strictEqual(t3().y, yC, 'the pointer moved: the page did not');
+            const tile = /^tgt:h:\d+:(h\d+_\d+)$/.exec(fk || '');
+            assert.ok(tile, 'the pointer landed on a video: ' + fk);
+            const nPlay = d.cmds('play').length;
+            await one(300, 300); lift();
+            await until(() => d.cmds('play').length > nPlay, 2000, 'a tap on the pad plays the video under the pointer');
+            assert.strictEqual(d.cmds('play').slice(-1)[0].id, tile[1], 'the one under the pointer');
+            hu.handlers.BTN_HOME(); await drawn();
+            await one(200, 200); await sleep(250); for (let k = 1; k <= 5; k++) await one(200 + k * 4, 200);
+            lift(); await drawn();
+            assert.ok(disp.ptrShown(), 'the pointer back');
+            await turn(1);
+            assert.ok(!disp.ptrShown(), 'a turn of the knob: the pointer goes');
+            // the app hidden behind the HMI's Home: touch mode off (the HMI's own use of the pad untouched); back: on again
+            const nSets = car.sets.length;
+            hu.ctx.app.emit('changeVisibility', { visible: false });
+            await until(() => car.sets.slice(nSets).indexOf('de.bmw.infotainment.controlelements.FrontCCU.ccsControlTouchCCU=TOUCH_NICHT_AKTIV') >= 0, 2000, 'hidden: touch mode off');
+            hu.ctx.app.emit('changeVisibility', { visible: true });
+            await until(() => car.sets.slice(nSets).lastIndexOf('de.bmw.infotainment.controlelements.FrontCCU.ccsControlTouchCCU=TOUCH_AKTIV') > 0, 2000, 'shown again: touch mode on');
+        }
+        console.log('ok   the touchpad: touch mode while shown (off behind Home), two fingers scroll, one moves a pointer, a tap plays');
+        // 10.1.0: the volume (the audio manager's events) - a pill with the level and up / down, 2 s
+        {
+            await until(() => car.ev.volumeChanged && car.ev.sinkMuteStateChanged, 2000, 'volumeChanged, sinkMuteStateChanged subscribed');
+            const pill = async () => { await sleep(30); await drawn(); return texts.slice(); };
+            car.ev.volumeChanged({ sinkID: 1, volume: 13 });
+            assert.ok((await pill()).indexOf('13') >= 0, 'volume up: the pill shows 13');
+            car.ev.volumeChanged({ sinkID: 1, volume: 11 });
+            assert.ok((await pill()).indexOf('11') >= 0, 'volume down: the pill shows 11');
+            car.ev.sinkMuteStateChanged({ sinkID: 1, muteState: 'MS_MUTED' });
+            const m = await pill();
+            assert.ok(m.indexOf('-') >= 0 && m.indexOf('11') < 0, 'muted: no level');
+            await sleep(2100);
+            assert.ok((await pill()).indexOf('-') < 0, 'gone 2 s later');
+        }
+        console.log('ok   the volume: a pill with the level, up / down and muted, 2 s');
         // the rail: Subscriptions
         at(/^rail:subs$/).run();
         await until(() => d.cmds('feed').slice(-1)[0].which === 'subs', 2000, 'the rail opens Subscriptions');
@@ -990,7 +1074,7 @@ async function appFrames() {
         console.log('ok   autoplay: the next video in the row, 5 s after the end');
         // Settings: the rail's gear; asks how the videos come; a quality chip changes only the setting (the next video),
         // This video too fetches it again; Check speed; the switches; the net event drawn
-        d.send({ ev: 'state', state: 'playing', id: 'ZYXWVUTSRQP', height: 480, version: '10.0.0' });
+        d.send({ ev: 'state', state: 'playing', id: 'ZYXWVUTSRQP', height: 480, version: '10.1.0' });
         hu.ctx.settings.set('quality', 'auto');
         hu.handlers.BTN_RESULTS();
         await sleep(100); await hu.loopFn();
@@ -1069,7 +1153,7 @@ async function appFrames() {
         // Play the queue plays the first, the next of it follows at the end; a played one leaves it; Clear takes two presses; kept
         const tap = (k) => { const t = disp.pageTargets.find((x) => x.key === k); assert.ok(t, k + ': ' + keys()); return t.run(); };
         const qfile = path.join(dir, 'queue.json'), qids = () => JSON.parse(fs.readFileSync(qfile, 'utf8')).map((r) => r.id);
-        d.send({ ev: 'state', state: 'idle', version: '10.0.0' });
+        d.send({ ev: 'state', state: 'idle', version: '10.1.0' });
         d.send({ ev: 'results', q: d.cmds('search').slice(-1)[0].q, items: ['QQQQQQQQQQ1', 'QQQQQQQQQQ2', 'QQQQQQQQQQ3'].map((id) => ({ id: id, title: 'Song ' + id.slice(-1), channel: 'Band', duration_s: 200 })) });
         hu.handlers.BTN_RESULTS();
         await sleep(100); await hu.loopFn();
@@ -1126,6 +1210,85 @@ async function appFrames() {
         tap('r:0:QQQQQQQQQQ2');
         await until(() => d.cmds('play').length > nP2, 2000, 'picking off: a tap plays again');
         console.log('ok   my queue: pick on any page (a tap adds, again removes), play it in order, Clear twice, kept in data/');
+        // 10.1.0 (JustAnotherPU's 0.5.0, #18): -10 s / +10 s held - previous / next video, with a finger and with the
+        // controller's press; quick ones still seek; with nothing after it, +10 s held stays +10 s
+        if (disp.place && disp.place.full) {
+            const plays = () => d.cmds('play').map((x) => x.id);
+            let drive = 0;                                       // the speed read afresh each time (an old one counts as moving)
+            const on = async (id, ms) => { speedH({ speedVehicleCentreOfGravity: drive }); d.send({ ev: 'state', state: 'playing', id: id }); d.send({ ev: 'time', elapsed: ms, total: 200000 }); await sleep(60); await hu.loopFn(); };
+            const btn = (k) => disp.pageTargets.find((t) => t.key === k && t.w < 300);
+            const showK = async (k) => { disp.onPageFocus(k); await sleep(60); await hu.loopFn(); };
+            const finger = async (k, ms, during) => {
+                await showK(k);
+                const b = btn(k); assert.ok(b, k + ': ' + keys());
+                const x = b.x + b.w / 2, y = b.y + b.h / 2;
+                disp._touch(1, x, y); await sleep(ms); said.length = 0; await hu.loopFn();
+                if (during) during();
+                disp._touch(3, x, y); await sleep(80); await hu.loopFn();
+            };
+            const press = (pb) => disp._ccu({ frontRotaryEncoderOperation: disp.ccuLast ? disp.ccuLast.k : 500, frontRotaryEncoderPushButton: pb, frontRotaryEncoderDeflection: 0 });
+            const tens = () => said.filter((x) => x === '10').length;
+            await until(() => plays().slice(-1)[0] === 'QQQQQQQQQQ2', 2000, 'the second of the three played from the results');
+            await on('QQQQQQQQQQ2', 500);
+            const n0 = plays().length, s0 = d.cmds('seek').length;
+            await finger('ov:rw', 700, () => assert.strictEqual(tens(), 1, 'held: -10 s shows previous (its 10 gone): ' + said.join('|')));
+            await until(() => plays().length > n0, 2000, 'let go: previous');
+            assert.deepStrictEqual(plays().slice(n0), ['QQQQQQQQQQ1'], 'held -10 s 0.5 s in: the video before');
+            await on('QQQQQQQQQQ1', 500);
+            disp.focusKey = 'tgt:ov:ff'; await showK('ov:ff');
+            press(1); await sleep(400); await hu.loopFn();
+            assert.strictEqual(plays().length, n0 + 1, 'the controller still pressed: nothing yet');
+            await sleep(300); said.length = 0; await hu.loopFn();
+            assert.strictEqual(tens(), 1, 'held: +10 s shows next');
+            press(0); await sleep(80); await hu.loopFn();
+            assert.deepStrictEqual(plays().slice(n0), ['QQQQQQQQQQ1', 'QQQQQQQQQQ2'], 'held +10 s (the controller): the next one, the one left');
+            assert.strictEqual(d.cmds('seek').length, s0, 'held: no seek');
+            await on('QQQQQQQQQQ2', 20000);
+            await finger('ov:rw', 100);
+            await lastIs(d, { cmd: 'seek', ms: 10000 }, 'a quick tap: -10 s');
+            disp.focusKey = 'tgt:ov:ff';
+            press(1); await sleep(100); press(0); await sleep(80); await hu.loopFn();
+            await lastIs(d, { cmd: 'seek', ms: 20000 }, 'a quick press of the controller: +10 s (from the -10 s)');
+            assert.strictEqual(plays().length, n0 + 2, 'quick ones: no other video');
+            await on('QQQQQQQQQQ2', 5000);
+            await finger('ov:rw', 700);
+            await lastIs(d, { cmd: 'seek', ms: 0 }, 'held -10 s 5 s in: back to its start');
+            assert.strictEqual(plays().length, n0 + 2, 'and no other video');
+            await on('QQQQQQQQQQ2', 500);
+            await finger('ov:ff', 700);
+            await until(() => plays().length > n0 + 2, 2000, 'held +10 s: next');
+            assert.strictEqual(plays().slice(-1)[0], 'QQQQQQQQQQ3', 'the last of the three');
+            await on('QQQQQQQQQQ3', 30000);
+            await finger('ov:ff', 700, () => assert.strictEqual(tens(), 2, 'nothing after it: held +10 s still shows 10'));
+            await lastIs(d, { cmd: 'seek', ms: 40000 }, 'nothing after it: let go, +10 s');
+            assert.strictEqual(plays().length, n0 + 3, 'and no other video');
+            await on('QQQQQQQQQQ3', 500);
+            await finger('ov:rw', 700);
+            await until(() => plays().length > n0 + 3, 2000, 'held -10 s again');
+            assert.strictEqual(plays().slice(-1)[0], 'QQQQQQQQQQ2', 'previous: back through the list');
+            // the finger slid off before letting go: nothing
+            await on('QQQQQQQQQQ2', 20000);
+            await showK('ov:rw');
+            { const b = btn('ov:rw'), x = b.x + b.w / 2, y = b.y + b.h / 2, n1 = plays().length, s1 = d.cmds('seek').length;
+              disp._touch(1, x, y); await sleep(100); disp._touch(2, x + 200, y); disp._touch(3, x + 200, y); await sleep(80); await hu.loopFn();
+              assert.deepStrictEqual([plays().length, d.cmds('seek').length], [n1, s1], 'slid off: no seek, no other video'); }
+            // podcast mode (driving): the big -10 s held, previous too
+            drive = 50 * 64;
+            await on('QQQQQQQQQQ2', 500);
+            assert.ok(btn('ov:rw') && btn('ov:rw').w > 120, 'podcast controls: ' + keys());
+            const n2 = plays().length;
+            await finger('ov:rw', 700, () => assert.strictEqual(said.indexOf('-10'), -1, 'podcast: held -10 s shows previous: ' + said.join('|')));
+            await until(() => plays().length > n2, 2000, 'podcast: held -10 s');
+            assert.strictEqual(plays().slice(-1)[0], 'QQQQQQQQQQ1', 'podcast: previous');
+            drive = 0;
+            await on('QQQQQQQQQQ1', 500);
+            // (as the test after it expects: the second played from the results)
+            hu.handlers.BTN_RESULTS(); await sleep(100); await hu.loopFn();
+            const n3 = plays().length;
+            tap('r:0:QQQQQQQQQQ2');
+            await until(() => plays().length > n3, 2000, 'the second again');
+        }
+        console.log('ok   -10 s / +10 s held: previous / next video (finger, controller, podcast view); quick ones seek; nothing next: +10 s');
         // the sleep timer (Settings): off -> 15 -> 30 -> 60 min -> to the video's end -> off; at its time a pause; to the end: nothing follows
         d.send({ ev: 'state', state: 'playing', id: 'QQQQQQQQQQ2' });
         tap('rail:settings'); await sleep(300); said.length = 0; await hu.loopFn();
@@ -1244,13 +1407,13 @@ function serviceVersion() {
     assert.strictEqual(m.serviceOld(), null, 'not said yet: no warning');
     m.onMsg({ ev: 'state', state: 'idle' });
     assert.strictEqual(m.serviceOld(), 'old', 'a state event without a version: an older service');
-    [['0.3.12', '0.3.12'], ['0.3.19', '0.3.19'], ['0.4.8', '0.4.8'], ['0.5.1', '0.5.1'], ['9.9.9', '9.9.9'], ['10.0.0', null], ['10.0.1', null], ['10.1.0', null], ['11.0.0', null], ['0.2.99', '0.2.99']].forEach(([v, want]) => {
+    [['0.3.12', '0.3.12'], ['0.3.19', '0.3.19'], ['0.4.8', '0.4.8'], ['0.5.1', '0.5.1'], ['9.9.9', '9.9.9'], ['10.0.0', '10.0.0'], ['10.0.1', '10.0.1'], ['10.1.0', null], ['10.1.1', null], ['11.0.0', null], ['0.2.99', '0.2.99']].forEach(([v, want]) => {
         m.onMsg({ ev: 'state', state: 'idle', version: v });
         assert.strictEqual(m.serviceOld(), want, v);
     });
     m.setConnected(false);
     assert.strictEqual(m.serviceOld(), null, 'not connected: the other notice');
-    console.log('ok   the service version: older than 10.0.0 (ours; the original\'s 0.4/0.5, or not said) is old');
+    console.log('ok   the service version: older than 10.1.0 (ours; 10.0.0, the original\'s 0.4/0.5, or not said) is old');
 }
 
 function channelSearch() {
@@ -1269,4 +1432,39 @@ function channelSearch() {
     console.log('ok   channel search: a letter = the names starting with it, a word = the names (or handles) holding it');
 }
 
-clientAndModel().then(appFrames).then(channelSearch).then(extrasModel).then(settingsKeep).then(serviceVersion).then(() => process.exit(0), (e) => { console.error('FAIL', e); process.exit(1); });
+// 10.1.0: Watch later whole - its first page shows (partial: still loading, longer to wait), then the whole list; the rest
+// late: what was read stays, no error; Home asks its first page only, not after a whole read lately; the whole list asked
+// while Home's first page loads follows it
+function watchLaterModel() {
+    const sent = [], m = new Model((o) => { sent.push(o); return true; });
+    m.setConnected(true); m.auth.state = 'signed_in';
+    const vids = (n) => Array.from({ length: n }, (_, i) => ({ id: 'W' + String(i).padStart(10, '0'), title: 'Later ' + i, channel: 'C' }));
+    assert.ok(m.feed('wl', true));
+    assert.deepStrictEqual(sent.slice(-1)[0], { cmd: 'feed', which: 'wl', first: true }, 'Home: the first page only');
+    assert.ok(!m.feed('wl'), 'the whole list asked while it loads: not sent now');
+    m.onMsg({ ev: 'feed', which: 'wl', items: vids(15), shelves: [] });
+    assert.deepStrictEqual(sent.slice(-1)[0], { cmd: 'feed', which: 'wl' }, 'then it follows');
+    const f = m.feeds.wl;
+    m.onMsg({ ev: 'feed', which: 'wl', items: vids(15), shelves: [], partial: true });
+    assert.ok(f.loading && f.items.length === 15, 'the first page shows, still loading');
+    const t0 = f.t;
+    assert.ok(!m.checkFeeds(t0 + 20000, 15000), 'the rest: longer than a feed to wait (20 s)');
+    m.onMsg({ ev: 'feed', which: 'wl', items: vids(300), shelves: [] });
+    assert.ok(!f.loading && !f.error && f.items.length === 300, 'the whole list: 300, more than a feed\'s 20');
+    assert.ok(!m.feed('wl', true), 'read whole lately: Home asks nothing');
+    f.whole = Date.now() - 700000;
+    assert.ok(m.feed('wl', true), '10 min later it does');
+    m.onMsg({ ev: 'feed', which: 'wl', items: vids(15), shelves: [] });
+    m.feed('wl');
+    m.onMsg({ ev: 'feed', which: 'wl', items: vids(15), shelves: [], partial: true });
+    assert.ok(m.checkFeeds(f.t + 90000, 15000), 'the rest 90 s late: it stops');
+    assert.ok(!f.loading && !f.error && f.items.length === 15, 'what was read stays, no error');
+    m.onMsg({ ev: 'feed', which: 'wl', items: vids(1200), shelves: [] });
+    assert.strictEqual(f.items.length, 1000, '1000 at most');
+    m.feed('home');
+    m.onMsg({ ev: 'feed', which: 'home', items: vids(50), shelves: [] });
+    assert.strictEqual(m.feeds.home.items.length, 20, 'Home\'s flat list: 20 as before');
+    console.log('ok   Watch later whole: the first page at once, then all (up to 1000); late: what was read stays; Home asks the first page');
+}
+
+clientAndModel().then(appFrames).then(channelSearch).then(extrasModel).then(settingsKeep).then(serviceVersion).then(watchLaterModel).then(() => process.exit(0), (e) => { console.error('FAIL', e); process.exit(1); });

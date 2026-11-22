@@ -46,6 +46,7 @@ const { setImage } = require('./kit/record');
 const { HMI } = require('./kit/display');
 const { tr, short } = require('./tr');
 const Parked = require('./kit/parked');
+const { Touchpad, TouchMode, MODE: PAD_MODE } = require('./kit/touchpad');
 const { Ctl, Model, clock, SERVICE_NEED, SOCKET, FEEDS, SHELF_MAX } = require('./yt');
 const { spell } = require('./speller');
 const { listSheet } = require('./kit/sheet');
@@ -58,6 +59,10 @@ const TOP = 38;                                          // the page shows from 
 const RAIL_W = 116;                                      // the icon rail, x 12..116
 const X0 = 136, TW = 320, TH = 180, PITCH = 348, PER_ROW = 4;   // tiles: 16:9 thumbs, four a row, the fifth peeking
 const TILE_H = TH + 98, HEAD_H = 50, SHELF_GAP = 30, GRID_GAP = 22;   // a tile with its text; a shelf's title row
+const VOL_MS = 2000;                                     // 10.1.0: the volume pill shows this long after a change
+// shortcut (as JustAnotherPU's 0.5.0): the car's top volume is not known yet; the bar grows past it - set it when measured
+const VOL_MAX = 40;
+const SKIP_HOLD_MS = 600;                                // 10.1.0: -10 s / +10 s held this long: previous / next video
 const OVERLAY_MS = 4000;                                 // the player's controls hide this long after a tap (playing)
 const SEARCH_MS = 8000;                                  // a search with no answer by then is an error on screen
 const SUGGEST = ['Music', 'News', 'Cars', 'Podcasts', 'Comedy', 'Trailers'].map((x) => tr(x));
@@ -95,7 +100,7 @@ mgu.run({
             if (!isFeed(mode)) return;
             if (model.auth.state !== 'signed_in') { model.authStart(); return; }
             model.feed(mode);
-            if (mode === 'home') model.feed('wl');
+            if (mode === 'home') model.feed('wl', true);                 // (Home's shelf: Watch later's first page)
             if (mode === 'subs') model.loadChannels();                    // Home's last shelf (one request at a time: idempotent)
         };
         const backKey = {};                              // page -> the tile the controller was on when it was left
@@ -213,7 +218,8 @@ mgu.run({
         // it: the tile tapped (its title and channel show while the video is prepared)
         // list: the row it was picked from; the videos after it play next when one ends (autoplay)
         const QUALITIES = ['auto', '720', '480', '360'];   // app.json's Video quality values, in the button's order
-        let queue = [], nextAt = 0;
+        // queue: the list's videos after the one playing (next first); prevs (10.1.0): those played before it, the nearest last
+        let queue = [], prevs = [], nextAt = 0;
         // VPN build 0.3.20 - my queue (owner, 19.11.2026: pick the videos parked, then drive). The rail's Queue page: Pick videos
         // (then a tap on any tile adds it, again removes it), Play the queue, Clear; kept in data/queue.json. A video of it
         // that plays leaves it; played from it, the next of it follows (qMode), as the row's do otherwise.
@@ -230,13 +236,16 @@ mgu.run({
         }
         const nextUp = () => (qMode ? myQ[0] : queue[0]);
         const takeNext = () => (qMode ? myQ[0] : queue.shift());
-        function play(id, it, list, fromQ) {
+        const playable = (r) => r && !r.act && /^[\w-]{11}$/.test(r.id);
+        // step: Next / Previous / autoplay / Try again (what was played before is kept); else a video picked anew
+        function play(id, it, list, fromQ, step) {
             show('player');
             qMode = !!fromQ;
             sleepHeld = false;
             if (inQ(id) >= 0) { myQ.splice(inQ(id), 1); saveQ(); }
-            if (list) { const i = list.findIndex((r) => r.id === id); queue = list.slice(i + 1).filter((r) => r && !r.act && /^[\w-]{11}$/.test(r.id)); }
-            else if (fromQ) queue = [];
+            if (list) { const i = list.findIndex((r) => r.id === id); queue = list.slice(i + 1).filter(playable); prevs = list.slice(0, Math.max(0, i)).filter(playable); }
+            else if (fromQ && !step) { queue = []; prevs = []; }
+            else if (!step) prevs = [];
             nextAt = 0;
             if (model.id === id && model.active()) return;
             // driving (the picture is not shown): only the sound is fetched - a megabyte a minute instead of five to eight, no wait for the video
@@ -249,9 +258,35 @@ mgu.run({
             if (model.state !== 'ended' || !nextUp() || mode !== 'player' || sleepEnd() || sleepHeld) { nextAt = 0; return null; }
             if (!nextAt) { nextAt = Date.now() + 5000; wake(); }
             if (Date.now() < nextAt) return nextUp();
-            const r = takeNext();
-            play(r.id, r, null, qMode);
+            skipNext();
             return null;
+        }
+        // 10.1.0 (JustAnotherPU's 0.5.0, #18): Next and Previous - the podcast view's Next, autoplay, -10 s / +10 s held.
+        // Next: the next video of the list it was picked from, or of my queue. Previous: back to the start when more
+        // than 3 s in or nothing was played before it (as music players do), else the video before it (that one goes
+        // back in front of the list, or of my queue)
+        const current = () => model.item(model.id) || { id: model.id, title: model.title, channel: model.channel };
+        function skipNext() {
+            const r = nextUp();
+            if (!r) return false;
+            if (model.id) { prevs.push(current()); if (prevs.length > Q_MAX) prevs.shift(); }
+            takeNext();
+            play(r.id, r, null, qMode, true);
+            return true;
+        }
+        function skipPrev() {
+            if (!model.id) return false;
+            if (model.elapsed > 3000 || !prevs.length) {
+                if (model.state === 'playing' || model.state === 'paused') model.skip(-model.elapsed);
+                else play(model.id, current(), null, qMode, true);              // ended or failed: from the start again
+                return true;
+            }
+            const cur = current();
+            if (!qMode) queue.unshift(cur);
+            else if (inQ(cur.id) < 0) { myQ.unshift({ id: cur.id, title: cur.title, channel: cur.channel, duration_s: cur.duration_s, meta: cur.meta }); if (myQ.length > Q_MAX) myQ.pop(); saveQ(); }
+            const r = prevs.pop();
+            play(r.id, r, null, qMode, true);
+            return true;
         }
         // VPN build 0.3.20 - the sleep timer (Settings): 15 / 30 / 60 min, or to the video's end; then a pause (no next video)
         const SLEEP = [0, 15, 30, 60, 'end'];
@@ -310,7 +345,7 @@ mgu.run({
             : model.stage === 'lookup' ? tr('Looking the video up on YouTube...')
                 : tr({ audio: 'Loading the sound... %s %', video: 'Loading the video... %s %' }[model.stage] || 'Preparing... %s %', Math.round(model.pct || 0)));
         // a failed play: Try again (the same video, the queue kept)
-        const again = () => { if (model.id) play(model.id, model.item(model.id)); };
+        const again = () => { if (model.id) play(model.id, model.item(model.id), null, qMode, true); };
         /* ---------- SponsorBlock: per category Skip, a Skip button (ask) or Off (Settings) ---------- */
         const SB = [['sponsor', 'sponsor'], ['selfpromo', 'self-promotion'], ['interaction', 'subscribe reminder'], ['intro', 'intro'], ['outro', 'end cards'], ['music_offtopic', 'non-music part']];
         const sbMode = (cat) => settings.get('sb_' + cat) || 'off';
@@ -419,6 +454,29 @@ mgu.run({
         setInterval(() => { try { batteryGuard(); } catch (e) { log.error('battery', e); } }, 1000);
         let ovUntil = 0, qrUntil = 0;   // qrUntil: the On phone QR card shows until then
         function wake() { ovUntil = Date.now() + OVERLAY_MS; dirty = true; }
+        // 10.1.0 (JustAnotherPU's 0.5.0, #18): -10 s / +10 s, a tap (finger or the controller's press) seeks 10 s; held
+        // SKIP_HOLD_MS the button turns into previous / next video (it shows it), and letting go takes it. With nothing
+        // to go on to, +10 s held stays +10 s. skipHold: {dir, armed, t} while held
+        let skipHold = null;
+        const skipHeld = (dir) => !!skipHold && skipHold.dir === dir && skipHold.armed;
+        const skipBtn = (dir) => (down, on) => {
+            if (down) {
+                clearTimeout(skipHold && skipHold.t);
+                const h = skipHold = { dir, armed: false, t: null };
+                h.t = setTimeout(() => { if (skipHold === h && (dir < 0 || nextUp())) { h.armed = true; wake(); } }, SKIP_HOLD_MS);
+                wake(); return;
+            }
+            const h = skipHold;
+            skipHold = null;
+            if (!h || h.dir !== dir) return;
+            clearTimeout(h.t);
+            if (on !== false) {
+                if (!h.armed) model.skip(dir * 10000);
+                else if (dir < 0) { log.info('held -10 s: previous'); skipPrev(); }
+                else { log.info('held +10 s: next'); skipNext(); }
+            }
+            wake();
+        };
         // it stays while there is no moving picture to look at
         // the sound and the picture waiting for the video still being fetched (a seek past it, a slow link): the overlay says so
         const loading = () => model.state === 'playing' && model.buffering && !noVideo();
@@ -426,7 +484,7 @@ mgu.run({
         const waitText = () => model.waitTo !== null && model.fetched !== null && model.waitTo > model.fetched
             ? tr('Loading the video: %s s more', Math.max(1, Math.ceil((model.waitTo - model.fetched) / 1000)))
             : tr('Loading the video up to here: %s of %s', clock(model.fetched || 0), clock(model.elapsed));
-        const pinned = () => model.state !== 'playing' || !videoShown || noVideo() || !!askSeg() || loading();
+        const pinned = () => model.state !== 'playing' || !videoShown || noVideo() || !!askSeg() || loading() || !!skipHold;
         const overlay = () => pinned() || Date.now() < ovUntil || Date.now() < qrUntil;
         // a tap beside the controls (no target): hides them
         if (ctx.onTap) ctx.onTap(() => { if (mode === 'player' && !pinned() && overlay()) { ovUntil = 0; dirty = true; } });
@@ -738,7 +796,7 @@ mgu.run({
             if (cv.own && st.max > 0) cv.scroll = true;
         }
         // the controller on a tile: its shelf turned and the page scrolled so that it shows whole
-        if (ctx.onPageFocus) ctx.onPageFocus((key) => {
+        if (ctx.onPageFocus) ctx.onPageFocus((key, how) => {
             if (key !== focusKey) dirty = true;
             focusKey = key;
             // resting ~1 s on a video: the daemon looks its streams up now, so a press plays ~2.5 s sooner
@@ -746,6 +804,7 @@ mgu.run({
             const vid = /^[a-z]+:\d+:([A-Za-z0-9_-]{11})$/.exec(key || '');
             if (vid) dwell = setTimeout(() => { if (focusKey === key) model.prefetch(vid[1]); }, 1000);
             if (key && key.indexOf('ov:') === 0) { wake(); return; }      // the controller in the player: its overlay
+            if (how === 'pointer') return;                                 // the touchpad's pointer picks what shows: the page stays put
             const w = key && laid.mode === mode && laid.where[key];
             if (w) reveal(w.ri, w.i);
         });
@@ -871,7 +930,7 @@ mgu.run({
                 secs = (model.resume.length ? [{ title: tr('Continue watching'), items: model.resume }] : [])
                     .concat(f.shelves || [{ title: tr('Recommended'), items: f.items, grid: true }])
                     .concat(wl && wl.items.length ? [{ title: tr('Watch later'), items: wl.items.slice(0, SHELF_MAX) }] : []);
-            } else secs = !f ? [] : f.shelves && which !== 'wl' ? f.shelves : [{ title: NAMES[which], sub: tr('%s videos', f.items.length), items: f.items, grid: true }];
+            } else secs = !f ? [] : f.shelves && which !== 'wl' ? f.shelves : [{ title: NAMES[which], sub: tr('%s videos', f.items.length) + (f.loading ? ' · ' + tr('Loading...') : ''), items: f.items, grid: true }];
             if (which === 'subs') secs = chanSections().concat(chanQ || !f || !f.items.length ? [] : secs);
             drawPage(cv, secs.map((sc) => (sc.chan ? sc : Object.assign({}, sc, { items: shown(sc.items) }))).filter((sc) => sc.chan || sc.items.length));
         }
@@ -1090,25 +1149,30 @@ mgu.run({
             } else if (model.state === 'preparing') cv.text(prepText(), x0, by + 50, 26, C.dim, LIT);
             // controls
             const mid = x0 + bw / 2 + (queue.length ? 0 : 100);   // with Next: four buttons; without: three, centred
-            const big = (key, x, r, light, fn, glyph) => {
+            const big = (key, x, r, light, fn, glyph, hold) => {
                 const f = focusKey === key;
                 cv.circle(x, cy, r, f ? '#3ea6ff' : light ? '#ffffff' : C.ph);
                 glyph(light && !f ? C.bg : '#ffffff');
-                tg(x - r - 10, cy - r - 10, 2 * r + 20, 2 * r + 20, run(fn), key, r + 10);
+                tg(x - r - 10, cy - r - 10, 2 * r + 20, 2 * r + 20, run(fn), key, r + 10, undefined, hold);
             };
-            const num = (t, x) => (c) => cv.text(t, x, cy + 14, 38, c, { literal: true, font: 'bold', align: 'center' });
+            // -10 s / +10 s; held, previous / next video (10.1.0), as the overlay's
+            const skip = (key, x, dir) => big(key, x, 58, false, () => model.skip(dir * 10000), (c) => {
+                if (!skipHeld(dir)) { cv.text(dir < 0 ? '-10' : '+10', x, cy + 14, 38, c, { literal: true, font: 'bold', align: 'center' }); return; }
+                cv.quad([[x - 18 * dir, cy - 26], [x - 18 * dir, cy + 26], [x + 16 * dir, cy], [x - 18 * dir, cy - 26]], c);
+                cv.fillRect(dir > 0 ? x + 17 : x - 26, cy - 26, 9, 52, c);
+            }, skipBtn(dir));
             if (live) {
-                big('ov:rw', mid - 300, 58, false, () => model.skip(-10000), num('-10', mid - 300));
+                skip('ov:rw', mid - 300, -1);
                 big('ov:play', mid - 100, 72, true, () => model.toggle(), (c) => {
                     if (model.state === 'paused') tri(cv, mid - 92, cy, 60, c);
                     else { cv.roundRect(mid - 124, cy - 32, 16, 64, 4, c); cv.roundRect(mid - 92, cy - 32, 16, 64, 4, c); }
                 });
-                big('ov:ff', mid + 100, 58, false, () => model.skip(10000), num('+10', mid + 100));
+                skip('ov:ff', mid + 100, 1);
             }
             else if (model.state === 'error' && model.id) big('ov:play', mid - 100, 72, true, again, (c) => retryGlyph(cv, mid - 100, cy, 30, c));
             if (nextUp()) {
                 const nx = mid + 300;
-                big('ov:next', nx, 58, false, () => { const r = takeNext(); play(r.id, r, null, qMode); }, (c) => {
+                big('ov:next', nx, 58, false, () => skipNext(), (c) => {
                     cv.quad([[nx - 22, cy - 26], [nx - 22, cy + 26], [nx + 12, cy], [nx - 22, cy - 26]], c); cv.fillRect(nx + 14, cy - 26, 9, 52, c);
                 });
                 const up = tr(qMode ? 'Next in the queue  ·  %s' : 'Up next  ·  %s', String(nextUp().title || nextUp().id)), uw = Math.min(700, cv.textWidth(up, 26, LIT) + 50);
@@ -1133,7 +1197,7 @@ mgu.run({
             cv.chrome = null;              // no header or bar composed over it (display.js present)
             // read: the page stays placed as the browsing pages (reaching down), so oy, and the targets with it, hold
             void cv.extra;
-            const tg = (x, y, w, h, run, key, r, turn) => cv.target(x - dx, y - dy, w, h, run, key, r, turn);
+            const tg = (x, y, w, h, run, key, r, turn, hold) => cv.target(x - dx, y - dy, w, h, run, key, r, turn, hold);
             cv.xf(1, 0, 0).fillRect(0, 0, pl.w, pl.h, '#000000');
             // driving, or a sound-only play (no picture to show): podcast mode (big controls, always shown)
             const pod = model.active() && (noVideo() || model.audioOnly);
@@ -1144,11 +1208,11 @@ mgu.run({
             const cx = SW / 2, cy = SH / 2 - 6, run = (fn) => () => { fn(); wake(); };
             if (pod) { drawPodcast(cv, SW, SH, LX, tg, run, live); hmiIcons(cv); return; }
             // a round control: dark, white when the controller is on it (its glyph dark then)
-            const ctl = (key, x, y, r, fn, glyph) => {
+            const ctl = (key, x, y, r, fn, glyph, hold) => {
                 const f = focusKey === key;
                 cv.circle(x, y, r, f ? '#ffffff' : '#00000099');
                 glyph(f ? '#0f0f0f' : '#ffffff');
-                tg(x - r - 6, y - r - 6, 2 * r + 12, 2 * r + 12, run(fn), key, r + 6);
+                tg(x - r - 6, y - r - 6, 2 * r + 12, 2 * r + 12, run(fn), key, r + 6, undefined, hold);
             };
             // top: back to the list, the title and channel over a scrim
             cv.gradientRect(0, 0, SW, 160, [[0, '#000000d8'], [1, '#00000000']]);
@@ -1199,17 +1263,23 @@ mgu.run({
                 cv.text(Math.round(p) + '%', cx, cy + 10, 30, '#ffffff', { literal: true, font: 'bold', align: 'center' });
                 cv.text(prepText(), cx, cy + 100, 26, '#dddddd', { literal: true, align: 'center' });
             } else if (live) {
-                const skip = (key, x, dir, ms) => ctl(key, x, cy, 42, () => model.skip(ms), (c) => {
+                // -10 s / +10 s; held, previous / next video (10.1.0: the button shows it, letting go takes it)
+                const skip = (key, x, dir) => ctl(key, x, cy, 42, () => model.skip(dir * 10000), (c) => {
+                    if (skipHeld(dir)) {
+                        cv.quad([[x - 14 * dir, cy - 20], [x - 14 * dir, cy + 20], [x + 12 * dir, cy], [x - 14 * dir, cy - 20]], c);
+                        cv.fillRect(dir > 0 ? x + 13 : x - 20, cy - 20, 7, 40, c);
+                        return;
+                    }
                     cv.arc(x, cy, 19, 23.5, dir < 0 ? 0 : 60, dir < 0 ? 300 : 360, c);
                     cv.quad([[x - 1 * dir, cy - 29], [x + 9 * dir, cy - 21], [x - 1 * dir, cy - 13], [x - 1 * dir, cy - 29]], c);
                     cv.text('10', x, cy + 7, 18, c, { literal: true, font: 'bold', align: 'center' });
-                });
-                skip('ov:rw', cx - 210, -1, -10000);
+                }, skipBtn(dir));
+                skip('ov:rw', cx - 210, -1);
                 ctl('ov:play', cx, cy, 58, () => model.toggle(), (c) => {
                     if (model.state === 'paused') tri(cv, cx + 5, cy, 46, c);
                     else { cv.roundRect(cx - 17, cy - 22, 12, 44, 3, c); cv.roundRect(cx + 5, cy - 22, 12, 44, 3, c); }
                 });
-                skip('ov:ff', cx + 210, 1, 10000);
+                skip('ov:ff', cx + 210, 1);
                 // right: Video quality (a press takes the next one; the video starts again there) and zoom (fill crops)
                 const qv = String(settings.get('quality') || 'auto'), fl = settings.get('fill') !== false, qx = SW - 330, zx = SW - 150;
                 ctl('ov:q', qx, cy, 42, () => pickQuality(QUALITIES[(QUALITIES.indexOf(qv) + 1) % QUALITIES.length]),
@@ -1267,6 +1337,82 @@ mgu.run({
             cv.xf();
         }
         let last = null, lastRev = -1, lastT = 0, upNext = null;
+
+        /* ---------- the controller's touchpad (10.1.0, JustAnotherPU's 0.5.0; kit/touchpad.js): two fingers scroll the page,
+         * as on an iPhone; one finger moves a pointer (a round dot), what is under it gets the controller, a tap plays it ---------- */
+        // the pad sends fingers only in touch mode: on while our page shows where the kit runs the screen (not behind
+        // the HMI's Home, not under its pop-up), off after - so the HMI's own use of the pad is never changed under it
+        const padWanted = () => !appHidden && ui.isVisible('VIEW') && (!ui.hasFocus || ui.hasFocus('VIEW')) && !!(last && last.own);
+        const pad = new Touchpad((dy) => { if (ctx.scroll && ctx.scroll(dy)) dirty = true; },
+            (dx, dy) => { if (ctx.pointer) ctx.pointer.move(dx, dy); }, () => { if (ctx.pointer) ctx.pointer.tap(); });
+        const touchMode = ctx.signals.proxy && ctx.signals.set ? new TouchMode(ctx.signals, log) : null;
+        Promise.resolve(ctx.signals.watch('de.bmw.infotainment.ControllerElements', '1', {
+            ZBETouchFrontSide: (v) => {
+                if (!padWanted()) { pad.reset(); return; }
+                if (v && v.statusSystemModeFrontSide !== PAD_MODE && touchMode) touchMode.lost();
+                pad.feed(v);
+            },
+        }, log)).catch((e) => log.warn('touchpad: ' + e));
+        if (touchMode) {
+            setInterval(() => { try { touchMode.want(padWanted()); } catch (e) { log.error('touch mode', e); } }, 500);
+            if (ctx.app && ctx.app.on) ctx.app.on('shutdown', () => touchMode.want(false));
+        }
+
+        /* ---------- the volume (10.1.0, JustAnotherPU's 0.5.0): the car's audio manager tells each change; a pill over the
+         * page shows it 2 s (the car's own volume pop-up is behind the video) ---------- */
+        // vol: {v, dir (+1 up, -1 down, 0), muted, until}; sinkVol: the last volume of each sink (its first change has a direction too)
+        let vol = null, volMax = VOL_MAX, volLogs = 0;
+        const sinkVol = {}, sinkMute = {};
+        function volShow(sink, v, muted) {
+            const was = sinkVol[sink];
+            if (typeof v === 'number') { sinkVol[sink] = v; volMax = Math.max(volMax, v); }
+            const cur = sinkVol[sink];
+            if (typeof cur !== 'number') return;
+            if (volLogs < 20) { volLogs++; log.info('volume: sink ' + sink + ' ' + cur + (muted ? ' muted' : '') + ' (was ' + was + ')'); }
+            vol = { v: cur, dir: typeof v === 'number' && typeof was === 'number' ? Math.sign(v - was) : 0, muted: !!muted, until: Date.now() + VOL_MS };
+            dirty = true;
+        }
+        if (ctx.signals.proxy) Promise.resolve().then(() => ctx.signals.proxy('org.genivi.am.commandinterface.CommandControl', '1')).then((p) => {
+            ctx.signals.call(p, 'getListMainSinks', {}).then((r) => {
+                const l = (r && r.listMainSinks) || [];
+                log.info('volume: sinks ' + l.map((k) => k.sinkID + ' ' + JSON.stringify(k.name) + ' ' + k.volume + ' ' + k.muteState).join(', '));
+                l.forEach((k) => { if (typeof k.volume === 'number') sinkVol[k.sinkID] = k.volume; });
+            }, (e) => log.warn('volume: sinks ' + e));
+            ctx.signals.on(p, 'volumeChanged', (m) => { if (m) volShow(m.sinkID, m.volume, sinkMute[m.sinkID]); }, log);
+            ctx.signals.on(p, 'sinkMuteStateChanged', (m) => {
+                if (!m) return;
+                sinkMute[m.sinkID] = m.muteState === 'MS_MUTED' || m.muteState === 1;
+                volShow(m.sinkID, undefined, sinkMute[m.sinkID]);
+            }, log);
+        }).catch((e) => log.warn('volume: ' + e));
+        // the pill: a speaker, the level as a bar and a number, an arrow up or down; top middle of the screen
+        function drawVolume(cv) {
+            if (!vol || Date.now() > vol.until) return;
+            const full = !!(cv.own && cv.place && cv.place.full && mode === 'player');
+            if (full) cv.xf(1, 0, 0); else cv.xf();
+            const ww = full ? cv.place.w : W, w = 460, h = 84, x = ww / 2 - w / 2, y = full ? 28 : 14, my = y + h / 2;
+            cv.roundRect(x, y, w, h, h / 2, '#1f1f1ff2');
+            const sx = x + 50;
+            cv.fillRect(sx - 18, my - 9, 11, 18, '#ffffff');
+            cv.quad([[sx - 8, my - 9], [sx + 7, my - 22], [sx + 7, my + 22], [sx - 8, my + 9]], '#ffffff');
+            if (vol.muted) {
+                cv.polyline([[sx + 16, my - 10], [sx + 34, my + 10]], 4, C.red);
+                cv.polyline([[sx + 34, my - 10], [sx + 16, my + 10]], 4, C.red);
+            } else {
+                cv.arc(sx + 8, my, 14, 18, 40, 140, '#ffffff');
+                if (vol.v > volMax / 2) cv.arc(sx + 8, my, 24, 28, 40, 140, '#ffffff');
+            }
+            const bx = x + 110, bw = 230, k = vol.muted ? 0 : Math.max(0, Math.min(1, vol.v / volMax));
+            cv.roundRect(bx, my - 6, bw, 12, 6, '#ffffff38');
+            if (k > 0) cv.roundRect(bx, my - 6, Math.max(12, bw * k), 12, 6, C.red);
+            const nx = x + w - 70;
+            cv.text(vol.muted ? '-' : String(vol.v), nx, my + 12, 34, '#ffffff', { literal: true, font: 'bold', align: 'center' });
+            if (vol.dir) {
+                const ax = x + w - 28, d = vol.dir > 0 ? -1 : 1;   // up: the point at the top
+                cv.quad([[ax - 11, my - 7 * d], [ax + 11, my - 7 * d], [ax, my + 10 * d], [ax - 11, my - 7 * d]], vol.dir > 0 ? '#7ddc8a' : '#ffb35c');
+            }
+            cv.xf();
+        }
         function render() {
             const now = Date.now();
             upNext = autoNext();
@@ -1284,6 +1430,7 @@ mgu.run({
                     // where the kit runs the screen the rail has the pages: the header shows just the name
                     if (cv.own) G.frame(cv, ctx.theme(), [], -1); else G.frame(cv, ctx.theme(), TABS.map((m) => NAMES[m]), TABS.indexOf(mode));
                 }
+                drawVolume(cv);
                 last = cv;
             }
             return ui.image('VIEW_GFX', last);

@@ -19,7 +19,7 @@ const readline = require('readline');
 const socksLib = require('./socks');
 
 // said in every state event: the app tells the owner when the service is older than it needs (component.json's; a test checks)
-const VERSION = '10.0.0';
+const VERSION = '10.1.0';
 const ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const SOURCE_ID = 1046, SINK_ID = 1024;
 const MEDIA_FILES = ['audio.m4a', 'index.bin', 'video.h264'];
@@ -317,6 +317,9 @@ const SCOPE = 'http://gdata.youtube.com https://www.googleapis.com/auth/youtube-
 const TOKEN_URL = YT + '/o/oauth2/token';
 const FEEDS = { home: 'FEwhat_to_watch', subs: 'FEsubscriptions', wl: 'VLWL' };
 const FEED_MAX = 50;
+// 10.1.0 (JustAnotherPU's service 0.4.3, #17): Watch later is read page by page - TVHTML5 sends 15 videos a page, and only
+// the first one was read. Up to WL_MAX videos (~150 B each on the line), at most PAGES_MAX next pages
+const WL_MAX = 1000, PAGES_MAX = 70;
 
 // method, url, headers, body (JSON or null) -> {status, body (utf8)}; no redirects (none seen on these URLs).
 // socks ("host:port"): through that SOCKS5 proxy, the name resolved by the proxy (lookup unused)
@@ -449,7 +452,20 @@ function videoTiles(o) {
     return out;
 }
 // A TVHTML5 browse answer -> its video tiles wherever they sit (shelves, tabs, the playlist), each id once.
+// root may be an array of pages (a playlist and its continuations): walked the same way, page order.
 function feedItems(root) { return videoTiles(root); }
+// A playlist page's (or a continuation's) next-page token, or null (10.1.0, from JustAnotherPU's service 0.4.3)
+function nextPageToken(root) {
+    let tok = null;
+    (function walk(o) {
+        if (tok || !o || typeof o !== 'object') return;
+        const l = o.playlistVideoListRenderer || o.playlistVideoListContinuation;
+        const c = l && l.continuations && l.continuations[0], n = c && (c.nextContinuationData || c.reloadContinuationData);
+        if (n && typeof n.continuation === 'string') { tok = n.continuation; return; }
+        Object.keys(o).forEach((k) => walk(o[k]));
+    })(root);
+    return tok;
+}
 const SHELF_MAX = 8, SHELF_TILES = 12;
 // A TVHTML5 browse answer -> [{title, items}], one per shelfRenderer with video tiles, page order. An untitled
 // shelf (Subscriptions' per-channel groups) is named after its channel when all its tiles share one.
@@ -665,25 +681,46 @@ Account.prototype.refresh = async function (a, out) {
 Account.prototype.browse = function (browseId, token) {
     return this.json('POST', YT + '/youtubei/v1/browse', { context: { client: FEED_CLIENT }, browseId: browseId }, { Authorization: 'Bearer ' + token });
 };
-// `feed` {which: home|subs|wl} -> feed{which, items, shelves} or feed{which, error}
-Account.prototype.feed = function (which) {
+// A playlist's first page plus its next pages until `max` videos -> [pages] (just [first] when it has no next one).
+// A next page that fails ends the list there: the videos already read still show. early([first]): called once, before
+// the next pages are read, so the first 15 show at once (a 1000-video playlist is ~70 requests)
+Account.prototype.morePages = async function (first, token, max, early) {
+    const pages = [first];
+    if (early && nextPageToken(first)) early(pages.slice());
+    for (let tok = nextPageToken(first), n = 0; tok && n < PAGES_MAX && feedItems(pages).length < max; n++) {
+        let r;
+        try { r = await this.json('POST', YT + '/youtubei/v1/browse', { context: { client: FEED_CLIENT }, continuation: tok }, { Authorization: 'Bearer ' + token }); } catch (e) { r = { status: e.message }; }
+        if (r.status !== 200 || !r.j) { this.log('next page: browse ' + r.status); break; }
+        pages.push(r.j);
+        tok = nextPageToken(r.j);
+    }
+    return pages;
+};
+// `feed` {which: home|subs|wl, first?} -> feed{which, items, shelves} or feed{which, error}; Watch later: its first
+// page at once as feed{..., partial: true}, then the whole list (up to WL_MAX). first: Watch later's first page only
+// (Home's shelf of it: 12 videos, not ~70 requests each time Home shows)
+Account.prototype.feed = function (which, first) {
     which = String(which);
     if (typeof FEEDS[which] !== 'string') { this.emit({ ev: 'feed', which: which, error: 'unknown feed' }); return Promise.resolve(); }
-    if (!this.feeding[which]) {
-        const done = () => { delete this.feeding[which]; };
-        this.feeding[which] = this.loadFeed(which);
-        this.feeding[which].then(done, done);
+    const key = which + (first ? '/first' : '');
+    if (!this.feeding[key]) {
+        const done = () => { delete this.feeding[key]; };
+        this.feeding[key] = this.loadFeed(which, !!first);
+        this.feeding[key].then(done, done);
     }
-    return this.feeding[which];
+    return this.feeding[key];
 };
-Account.prototype.loadFeed = async function (which) {
+Account.prototype.loadFeed = async function (which, first) {
     const g = this.gen;
     try {
-        let r = await this.browse(FEEDS[which], await this.token(false));
-        if (r.status === 401) r = await this.browse(FEEDS[which], await this.token(true)); // the token died early
+        let tok = await this.token(false), r = await this.browse(FEEDS[which], tok);
+        if (r.status === 401) r = await this.browse(FEEDS[which], tok = await this.token(true)); // the token died early
         if (g !== this.gen) throw Object.assign(new Error('signed out'), { signedOut: true });
         if (r.status !== 200 || !r.j) throw new Error('browse ' + r.status);
-        this.emit({ ev: 'feed', which: which, items: feedItems(r.j).slice(0, FEED_MAX), shelves: feedShelves(r.j) });
+        const pl = which === 'wl' && !first, max = pl ? WL_MAX : FEED_MAX;
+        const pages = !pl ? [r.j] : await this.morePages(r.j, tok, max, (p) => this.emit({ ev: 'feed', which: which, items: feedItems(p).slice(0, max), shelves: [], partial: true }));
+        if (g !== this.gen) throw Object.assign(new Error('signed out'), { signedOut: true });
+        this.emit({ ev: 'feed', which: which, items: feedItems(pages).slice(0, max), shelves: feedShelves(r.j) });
     } catch (e) {
         if (!e.signedOut) this.log('feed ' + which + ': ' + e.message);
         this.emit({ ev: 'feed', which: which, error: e.signedOut ? 'signed out' : e.noUid ? e.message : 'feed offline' });
@@ -1162,7 +1199,7 @@ Daemon.prototype.onLine = function (line) {
     case 'auth': return this.account.start();
     case 'auth_status': return this.emit(this.account.status());
     case 'sign_out': return this.account.signOut();
-    case 'feed': return this.account.feed(m.which);
+    case 'feed': return this.account.feed(m.which, m.first === true);
     case 'channels': return this.account.channels();
     case 'channel': return this.account.channel(m.id);
     default: return this.emit({ ev: 'error', msg: 'unknown cmd ' + m.cmd });
@@ -1977,7 +2014,7 @@ Daemon.prototype.close = async function () {
     if (this.server) this.server.close();
 };
 
-module.exports = { VERSION: VERSION, measureRequest: measureRequest, qualityHeight: qualityHeight, channelTiles: channelTiles, Daemon: Daemon, Audio: Audio, Account: Account, feedItems: feedItems, isPlayable: isPlayable, isAudioReady: isAudioReady, feedShelves: feedShelves, ytRequest: ytRequest, uplinkLookup: uplinkLookup, pickFetchUid: pickFetchUid, fetchRequest: fetchRequest, listCache: listCache, pruneCache: pruneCache, isReady: isReady };
+module.exports = { VERSION: VERSION, measureRequest: measureRequest, qualityHeight: qualityHeight, channelTiles: channelTiles, Daemon: Daemon, Audio: Audio, Account: Account, feedItems: feedItems, nextPageToken: nextPageToken, isPlayable: isPlayable, isAudioReady: isAudioReady, feedShelves: feedShelves, ytRequest: ytRequest, uplinkLookup: uplinkLookup, pickFetchUid: pickFetchUid, fetchRequest: fetchRequest, listCache: listCache, pruneCache: pruneCache, isReady: isReady };
 
 // the uplink's DNS servers (its lease): the system resolver (127.0.0.1) answers no internet names. No
 // lease (uplink down or not installed): the system resolver, as before

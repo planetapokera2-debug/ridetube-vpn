@@ -1,5 +1,33 @@
 # Changelog
 
+## App 10.1.0, service 10.1.0 (VPN build, modified version)
+
+Owner, 22.11.2026: «давай» - the original's 0.5 features (JustAnotherPU: app 0.5.0/0.5.1, service 0.4.3), ported onto
+ours (built on its 0.3.8): its code, adapted, and its tests.
+
+- -10 s / +10 s held: previous / next video (#18 there). A tap (a finger or the controller's press) still seeks 10 s;
+  held over 0.6 s the button shows previous / next, and letting go takes it. Next: the next video of the list it was
+  picked from, or of my queue; Previous: back to the start when more than 3 s in or nothing was played before it,
+  else the video before it. In the player and in the podcast view; with nothing after it, +10 s held stays +10 s.
+  The podcast view's Next and autoplay go the same way, so Previous goes back after them too. Try again keeps my queue.
+- The controller's touchpad: two fingers scroll the page, as on an iPhone; one finger moves a pointer (a round dot),
+  the video under it is selected and a tap on the pad (or the knob pressed) plays it; turning the knob hides it, as
+  does 5 s still. The app turns the pad's touch mode on while its page shows (not behind the HMI's Home, not under a
+  pop-up) and off when it hides, as the HMI's speller does (kit/touchpad.js; display.js: the pointer, hold targets).
+- The volume: turning it (the knob, the wheel's buttons, mute) shows the level as a bar and a number with an arrow up
+  or down for 2 s, over the video too, where the car's own pop-up is hidden behind it (CommandControl).
+- Watch later whole: the service reads it page by page (TVHTML5 sends 15 a page; up to 1000 videos, 70 pages); the
+  first page shows at once («Загрузка...» in the title) while the rest comes. Before, the app showed 20 at most. Home's
+  Watch later shelf asks the first page only (not ~70 requests each time Home shows), and none when the whole list was
+  read in the last 10 minutes. A next page that fails, or a rest that takes over 90 s: what was read stays, no error.
+- The package's manifest names the interfaces (MainApp makes their SOME/IP configs at install): FrontCCU
+  (ccsControlTouchCCU), ControllerElements (ZBETouchFrontSide), CommandControl (getListMainSinks, volumeChanged,
+  sinkMuteStateChanged). The app needs service 10.1.0.
+- Tests: the held buttons (finger, controller, quick ones, slid off, nothing next, the podcast view), the touchpad
+  (touch mode on, off behind Home; two fingers, one finger, a hovering or resting hand; the pointer, a tap plays),
+  the volume pill, Watch later's pages (the model; the service: three pages, a failing one, first only, Home, 1000).
+  Node 25 and Node 8.
+
 ## App 10.0.0, service 10.0.0 (VPN build, modified version)
 
 Owner, 21.11.2026: the car's app list still said RideTube; a 720p video froze for seconds at 0:38 («Загружаю видео до
